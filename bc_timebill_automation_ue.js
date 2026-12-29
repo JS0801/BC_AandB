@@ -2,7 +2,7 @@
  * @NApiVersion 2.1
  * @NScriptType UserEventScript
  */
-define(['N/record', 'N/log', 'N/search'], function (record, log, search) {
+define(['N/record', 'N/log', 'N/search', 'N/runtime'], function (record, log, search, runtime) {
   const FIELD = {
     EMPLOYEE: 'employee',
     TRANDATE: 'trandate',
@@ -41,12 +41,13 @@ define(['N/record', 'N/log', 'N/search'], function (record, log, search) {
 
     SO_ASSET: 'custbody_nx_asset',
     SO_CASE: 'custbody_nx_case',
+    APPLIED_TIME: 'custbody_bc_558_applied_time',
 
     ASSET_DISTANCE: 'custrecord_bc_fsm_asset_dist_yard'
   };
 
   const OXY_CUSTOMER_ID = '1480';
-  const FALLBACK_TEST_RATE = 100;
+  const SO_LOCATION_PARAM = 'custscript_bc_558_so_location';
   const SHOP_DELIVERY_TASK_TYPES = ['15', '16', '17', '18'];
   const ADMIN_TASK_TYPE = '4';
   const ASSET_RECORD_TYPE = 'customrecord_nx_asset';
@@ -147,10 +148,19 @@ define(['N/record', 'N/log', 'N/search'], function (record, log, search) {
         createdTimebillIds: []
       };
 
+      const skipOrder = SHOP_DELIVERY_TASK_TYPES.indexOf(taskTypeId) !== -1;
+      let salesOrderId;
       if (isAdminTask) {
         log.audit('OT split and team replication skipped', 'Task ' + taskId + ' is an Admin task (type ' + ADMIN_TASK_TYPE + '). Admin time is entered individually and is not split.');
       } else {
-        splitResult = runOtSplit(timebill, totalHours);
+        splitResult = planOtSplit(timebill, totalHours);
+        // Validate the order in memory before writing time records.
+        if (!skipOrder) {
+          salesOrderId = saveOrderOnce(task, timebill, splitResult, totalHours);
+        }
+        if (splitResult.segments) {
+          saveOtSplit(timebill, splitResult);
+        }
         const sourceTimebillIds = [timebillId].concat(splitResult.createdTimebillIds);
         teamResult = replicateTeamTime(sourceTimebillIds, task, leadTechId);
       }
@@ -169,7 +179,7 @@ define(['N/record', 'N/log', 'N/search'], function (record, log, search) {
         return;
       }
 
-      if (SHOP_DELIVERY_TASK_TYPES.indexOf(taskTypeId) !== -1) {
+      if (skipOrder) {
         log.audit('FSM Time Automation complete', {
           timebillId: timebillId,
           message: 'Shop/Delivery task. SO work skipped.',
@@ -177,72 +187,6 @@ define(['N/record', 'N/log', 'N/search'], function (record, log, search) {
           relatedTimeEntryIds: relatedTimeEntryIds
         });
         return;
-      }
-
-      const caseId = task.getValue(FIELD.TASK_CASE);
-      if (!caseId) {
-        log.error('FSM Time Automation stopped', 'Task ' + taskId + ' has no linked support case.');
-        return;
-      }
-
-      const soInfo = getSalesOrder(task, caseId);
-      const salesOrder = soInfo.salesOrder;
-      const isOxy = String(task.getValue(FIELD.TASK_CUSTOMER) || '') === OXY_CUSTOMER_ID;
-      const config = readConfig();
-
-      if (isOxy) {
-        addOxyLines(salesOrder, timebill, splitResult, config);
-        addEquipmentLines(salesOrder, timebill, config, true);
-      } else {
-        addOrUpdateLine(salesOrder, config.items.truckTools, totalHours, 'Truck W Tools');
-        addLineOnce(salesOrder, config.items.safetyFee, 1, 'Safety Fee');
-        addEquipmentLines(salesOrder, timebill, config, false);
-        addMileageLine(salesOrder, task, config);
-      }
-
-      const salesOrderId = salesOrder.save({
-        enableSourcing: true,
-        ignoreMandatoryFields: true
-      });
-
-      if (soInfo.created) {
-        logAuditJson('New Sales Order saved JSON', {
-          recordType: 'salesorder',
-          operation: 'save',
-          salesOrderId: salesOrderId,
-          caseId: caseId,
-          fields: [
-            { fieldId: 'entity', value: task.getValue(FIELD.TASK_CUSTOMER) },
-            { fieldId: 'subsidiary', value: soInfo.setupValues.subsidiary },
-            { fieldId: 'location', value: soInfo.setupValues.location },
-            { fieldId: FIELD.SO_ASSET, value: soInfo.setupValues.asset },
-            { fieldId: FIELD.SO_CASE, value: soInfo.setupValues.caseId },
-            { fieldId: 'job', value: soInfo.setupValues.job }
-          ]
-        });
-        logAuditJson('Case SO writeback JSON', {
-          recordType: 'supportcase',
-          id: caseId,
-          operation: 'submitFields',
-          fields: [
-            { fieldId: FIELD.CASE_SO, value: salesOrderId }
-          ]
-        });
-        record.submitFields({
-          type: record.Type.SUPPORT_CASE,
-          id: caseId,
-          values: {
-            [FIELD.CASE_SO]: salesOrderId
-          },
-          options: {
-            enableSourcing: false,
-            ignoreMandatoryFields: true
-          }
-        });
-        log.audit('New Sales Order linked to Case', {
-          caseId: caseId,
-          salesOrderId: salesOrderId
-        });
       }
 
       log.audit('FSM Time Automation complete', {
@@ -360,7 +304,85 @@ define(['N/record', 'N/log', 'N/search'], function (record, log, search) {
     return value === null || value === undefined ? '' : String(value);
   }
 
-  function runOtSplit(timebill, totalHours) {
+  // Keep the receipt on the order itself so it commits with the quantities.
+  function findAppliedOrder(token) {
+    const matches = search.create({
+      type: search.Type.SALES_ORDER,
+      filters: [['mainline', 'is', 'T'], 'AND', [FIELD.APPLIED_TIME, 'contains', token]],
+      columns: ['internalid']
+    }).run().getRange({ start: 0, end: 2 });
+    if (matches.length > 1) {
+      throw new Error('Multiple sales orders contain time bill ' + token + '. Review before retry.');
+    }
+    return matches.length ? matches[0].id : null;
+  }
+
+  function linkOrder(caseId, orderId) {
+    const current = record.load({ type: record.Type.SUPPORT_CASE, id: caseId }).getValue(FIELD.CASE_SO);
+    if (current && String(current) !== String(orderId)) {
+      throw new Error('Case ' + caseId + ' already has another order. Review SO ' + orderId);
+    }
+    if (!current) {
+      record.submitFields({
+        type: record.Type.SUPPORT_CASE, id: caseId,
+        values: { [FIELD.CASE_SO]: orderId },
+        options: { enableSourcing: false, ignoreMandatoryFields: true }
+      });
+    }
+  }
+
+  function saveOrderOnce(task, timebill, splitResult, totalHours) {
+    const caseId = task.getValue(FIELD.TASK_CASE);
+    if (!caseId) {
+      throw new Error('Task ' + task.id + ' has no linked support case.');
+    }
+
+    const token = '|' + timebill.id + '|';
+    const appliedId = findAppliedOrder(token);
+    if (appliedId) {
+      const saved = record.load({ type: record.Type.SALES_ORDER, id: appliedId });
+      const savedCase = saved.getValue(FIELD.SO_CASE);
+      const linkedId = record.load({ type: record.Type.SUPPORT_CASE, id: caseId }).getValue(FIELD.CASE_SO);
+      if (String(saved.getValue(FIELD.APPLIED_TIME) || '').indexOf(token) < 0 ||
+          (String(savedCase) !== String(caseId) && String(linkedId) !== String(appliedId))) {
+        throw new Error('Verify time bill ' + timebill.id + ' and sales order ' + appliedId + ' before retry.');
+      }
+      linkOrder(caseId, appliedId);
+      log.audit('DEV-558 resumed saved order', { timebillId: timebill.id, salesOrderId: appliedId });
+      return appliedId;
+    }
+
+    const soInfo = getSalesOrder(task, caseId);
+    const salesOrder = soInfo.salesOrder;
+    const prior = String(salesOrder.getValue(FIELD.APPLIED_TIME) || '');
+    if (prior.indexOf(token) >= 0) return salesOrder.id;
+    if (prior.length + token.length > 4000) {
+      throw new Error('DEV-558 applied time field is full. Review order ' + salesOrder.id);
+    }
+    const isOxy = String(task.getValue(FIELD.TASK_CUSTOMER) || '') === OXY_CUSTOMER_ID;
+    const config = readConfig();
+
+    if (isOxy) {
+      addOxyLines(salesOrder, timebill, splitResult, config);
+      addEquipmentLines(salesOrder, timebill, config, true);
+    } else {
+      addOrUpdateLine(salesOrder, config.items.truckTools, totalHours, 'Truck W Tools');
+      addLineOnce(salesOrder, config.items.safetyFee, 1, 'Safety Fee');
+      addEquipmentLines(salesOrder, timebill, config, false);
+      addMileageLine(salesOrder, task, config);
+    }
+
+    salesOrder.setValue({ fieldId: FIELD.APPLIED_TIME, value: prior + token });
+    if (salesOrder.getValue(FIELD.APPLIED_TIME) !== prior + token) {
+      throw new Error('Cannot record the applied time bill on this order.');
+    }
+    const orderId = salesOrder.save({ enableSourcing: true, ignoreMandatoryFields: true });
+    if (!orderId) throw new Error('Sales order save returned no ID.');
+    if (soInfo.created) linkOrder(caseId, orderId);
+    return orderId;
+  }
+
+  function planOtSplit(timebill, totalHours) {
     const timebillId = timebill.id;
     const start = timebill.getValue(FIELD.TIME_START);
     const end = timebill.getValue(FIELD.TIME_END);
@@ -407,6 +429,14 @@ define(['N/record', 'N/log', 'N/search'], function (record, log, search) {
     result.otHours = sumHours(segments, 'OT');
     result.otItemId = otItemId;
 
+    result.segments = segments;
+    result.originalItemId = originalItemId;
+    return result;
+  }
+
+  function saveOtSplit(timebill, result) {
+    const timebillId = timebill.id;
+    const { segments, originalItemId, otItemId } = result;
     const first = segments[0];
     setTimeSegmentValues(timebill, first, originalItemId, otItemId);
     timebill.setValue({ fieldId: FIELD.PROCESSED, value: true });
@@ -704,7 +734,7 @@ define(['N/record', 'N/log', 'N/search'], function (record, log, search) {
       customer: task.getValue(FIELD.TASK_CUSTOMER),
       trandate: new Date(),
       subsidiary: supportCase.getValue(FIELD.CASE_SUBSIDIARY),
-      location: 1,
+      location: existingSalesOrderId ? null : requireLocation(),
       asset: task.getValue(FIELD.TASK_ASSET),
       caseId: caseId,
       job: task.getValue(FIELD.TASK_JOB)
@@ -816,8 +846,7 @@ define(['N/record', 'N/log', 'N/search'], function (record, log, search) {
 
   function addOrUpdateLine(salesOrder, itemId, quantity, label) {
     if (!itemId) {
-      log.error(label + ' skipped', 'Item is not configured.');
-      return;
+      throw new Error('Missing billing item mapping for ' + label);
     }
 
     const line = findItemLine(salesOrder, itemId);
@@ -837,7 +866,7 @@ define(['N/record', 'N/log', 'N/search'], function (record, log, search) {
         fieldId: 'quantity',
         value: newQuantity
       });
-      const rateInfo = setFallbackRateIfMissing(salesOrder, lineFields, label);
+      const rateInfo = requireRate(salesOrder, itemId, label);
       logAuditJson('SO item line field JSON', {
         label: label,
         recordType: 'salesorder',
@@ -868,7 +897,7 @@ define(['N/record', 'N/log', 'N/search'], function (record, log, search) {
     salesOrder.selectNewLine({ sublistId: 'item' });
     salesOrder.setCurrentSublistValue({ sublistId: 'item', fieldId: 'item', value: itemId });
     salesOrder.setCurrentSublistValue({ sublistId: 'item', fieldId: 'quantity', value: toNumber(quantity) });
-    const rateInfo = setFallbackRateIfMissing(salesOrder, lineFields, label);
+    const rateInfo = requireRate(salesOrder, itemId, label);
     logAuditJson('SO item line field JSON', {
       label: label,
       recordType: 'salesorder',
@@ -883,8 +912,7 @@ define(['N/record', 'N/log', 'N/search'], function (record, log, search) {
 
   function addLineOnce(salesOrder, itemId, quantity, label) {
     if (!itemId) {
-      log.error(label + ' skipped', 'Item is not configured.');
-      return;
+      throw new Error('Missing billing item mapping for ' + label);
     }
 
     const line = findItemLine(salesOrder, itemId);
@@ -911,7 +939,7 @@ define(['N/record', 'N/log', 'N/search'], function (record, log, search) {
     salesOrder.selectNewLine({ sublistId: 'item' });
     salesOrder.setCurrentSublistValue({ sublistId: 'item', fieldId: 'item', value: itemId });
     salesOrder.setCurrentSublistValue({ sublistId: 'item', fieldId: 'quantity', value: toNumber(quantity) });
-    const rateInfo = setFallbackRateIfMissing(salesOrder, lineFields, label);
+    const rateInfo = requireRate(salesOrder, itemId, label);
     logAuditJson('SO item line field JSON', {
       label: label,
       recordType: 'salesorder',
@@ -924,51 +952,20 @@ define(['N/record', 'N/log', 'N/search'], function (record, log, search) {
     log.audit(label + ' added', 'Quantity ' + quantity + '.');
   }
 
-  function setFallbackRateIfMissing(salesOrder, lineFields, label) {
-    const sourcedRate = salesOrder.getCurrentSublistValue({
-      sublistId: 'item',
-      fieldId: 'rate'
-    });
-
-    if (hasUsableRate(sourcedRate)) {
-      return {
-        fallbackApplied: false,
-        sourcedRate: sourcedRate
-      };
+  function requireLocation() {
+    const location = Number(runtime.getCurrentScript().getParameter({ name: SO_LOCATION_PARAM }));
+    if (!Number.isSafeInteger(location) || location <= 0) {
+      throw new Error('Set the sales order location parameter ' + SO_LOCATION_PARAM + ' before billing.');
     }
-
-    try {
-      salesOrder.setCurrentSublistValue({
-        sublistId: 'item',
-        fieldId: 'price',
-        value: -1
-      });
-      lineFields.push({ fieldId: 'price', value: -1 });
-    } catch (e) {
-      log.audit(label + ' custom price level skipped', {
-        message: e.message
-      });
-    }
-
-    salesOrder.setCurrentSublistValue({
-      sublistId: 'item',
-      fieldId: 'rate',
-      value: FALLBACK_TEST_RATE
-    });
-    lineFields.push({ fieldId: 'rate', value: FALLBACK_TEST_RATE });
-
-    return {
-      fallbackApplied: true,
-      sourcedRate: sourcedRate,
-      fallbackRate: FALLBACK_TEST_RATE
-    };
+    return location;
   }
 
-  function hasUsableRate(value) {
-    if (value === null || value === undefined || value === '') {
-      return false;
+  function requireRate(salesOrder, itemId, label) {
+    const rate = salesOrder.getCurrentSublistValue({ sublistId: 'item', fieldId: 'rate' });
+    if (!Number.isFinite(Number(rate)) || Number(rate) === 0) {
+      throw new Error('Missing or invalid rate for ' + label + ' (item ' + itemId + '). Check pricing before billing.');
     }
-    return toNumber(value) !== 0;
+    return { sourcedRate: rate };
   }
 
   function findItemLine(salesOrder, itemId) {
