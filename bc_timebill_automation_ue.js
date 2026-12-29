@@ -126,7 +126,7 @@ define(['N/record', 'N/log', 'N/search'], function (record, log, search) {
       const taskTypeId = String(task.getValue(FIELD.TASK_TYPE) || '');
       const isAdminTask = taskTypeId === ADMIN_TASK_TYPE;
 
-      const totalHours = toNumber(timebill.getValue(FIELD.HOURS));
+      const totalHours = roundHours(timebill.getValue(FIELD.HOURS));
       log.audit('FSM Time Automation started', {
         timebillId: timebillId,
         taskId: taskId,
@@ -400,7 +400,7 @@ define(['N/record', 'N/log', 'N/search'], function (record, log, search) {
     }
 
     if (segments.length === 1) {
-      segments[0].hours = totalHours;
+      segments[0].hours = roundHours(totalHours);
     }
 
     result.rtHours = sumHours(segments, 'RT');
@@ -461,7 +461,7 @@ define(['N/record', 'N/log', 'N/search'], function (record, log, search) {
       }
       splitTime.setValue({ fieldId: FIELD.TIME_START, value: segments[i].start });
       splitTime.setValue({ fieldId: FIELD.TIME_END, value: segments[i].end });
-      splitTime.setValue({ fieldId: FIELD.HOURS, value: segments[i].hours });
+      splitTime.setValue({ fieldId: FIELD.HOURS, value: roundHours(segments[i].hours) });
       if (splitAsset) {
         splitTime.setValue({ fieldId: FIELD.NX_ASSET, value: splitAsset });
       }
@@ -546,7 +546,7 @@ define(['N/record', 'N/log', 'N/search'], function (record, log, search) {
   }
 
   function setTimeSegmentValues(timebill, segment, originalItemId, otItemId) {
-    timebill.setValue({ fieldId: FIELD.HOURS, value: segment.hours });
+    timebill.setValue({ fieldId: FIELD.HOURS, value: roundHours(segment.hours) });
     timebill.setValue({ fieldId: FIELD.TIME_START, value: segment.start });
     timebill.setValue({ fieldId: FIELD.TIME_END, value: segment.end });
     timebill.setValue({ fieldId: FIELD.ITEM, value: segment.type === 'OT' ? otItemId : originalItemId });
@@ -579,7 +579,7 @@ define(['N/record', 'N/log', 'N/search'], function (record, log, search) {
       const sourceLocation = sourceTime.getValue(FIELD.LOCATION);
       const sourceStart = sourceTime.getValue(FIELD.TIME_START);
       const sourceEnd = sourceTime.getValue(FIELD.TIME_END);
-      const sourceHours = sourceTime.getValue(FIELD.HOURS);
+      const sourceHours = roundHours(sourceTime.getValue(FIELD.HOURS));
       const sourceAsset = sourceTime.getValue(FIELD.NX_ASSET);
       const sourceCase = sourceTime.getValue(FIELD.NX_CASE);
       const sourceNxTask = sourceTime.getValue(FIELD.NX_TASK);
@@ -1010,10 +1010,27 @@ define(['N/record', 'N/log', 'N/search'], function (record, log, search) {
     return Array.isArray(value) ? value : [value];
   }
 
-  function toNumber(value) {
-    const numberValue = parseFloat(value);
-    return isNaN(numberValue) ? 0 : numberValue.toFixed(2);
+function toNumber(value) {
+  if (value === null || value === undefined || value === '') {
+    return 0;
   }
+
+  if (typeof value === 'string' && value.indexOf(':') !== -1) {
+    const parts = value.split(':');
+    const hourValue = parseFloat(parts[0]);
+    const minuteValue = parseFloat(parts[1]);
+    if (!isNaN(hourValue) && !isNaN(minuteValue)) {
+      return hourValue + (minuteValue / 60);
+    }
+  }
+
+  const numberValue = parseFloat(value);
+  return isNaN(numberValue) ? 0 : numberValue;
+}
+
+function roundHours(value) {
+  return Math.round(toNumber(value) * 100) / 100;
+}
 
   function roundHours(value) {
     return Math.round(toNumber(value) * 10000) / 10000;
